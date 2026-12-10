@@ -37,7 +37,11 @@ final class FrameRouter {
     private let queue: DispatchQueue
 
     private var mode: Mode = .idle
-    private var latestLiveOutput: CVPixelBuffer?
+    /// The newest webcam frame, as captured. Scaled to the output only when
+    /// something needs it (see `liveOutput()`): while the loop plays, nobody
+    /// sees the live picture, so scaling every frame would only burn power.
+    private var latestLiveFrame: CVPixelBuffer?
+    private var scaledLiveFrame: (source: CVPixelBuffer, output: CVPixelBuffer)?
     /// What viewers see right now, held still during a freeze.
     private var lastEmitted: CVPixelBuffer?
 
@@ -122,7 +126,8 @@ final class FrameRouter {
             self.endTransition()
             self.pendingLiveStep = nil
             self.loopEngine?.stop()
-            self.latestLiveOutput = nil
+            self.latestLiveFrame = nil
+            self.scaledLiveFrame = nil
             self.lastEmitted = nil
             self.setMode(.idle)
         }
@@ -141,12 +146,20 @@ final class FrameRouter {
         // Idle (e.g. recording a clip with the camera off): nothing to send.
         guard mode != .idle,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let scaled = pipeline.scaledToOutput(pixelBuffer)
-        latestLiveOutput = scaled
+        latestLiveFrame = pixelBuffer
         // Only the live path emits when we're steady-state live.
-        if mode == .live, !transitionActive, let scaled {
+        if mode == .live, !transitionActive, let scaled = liveOutput() {
             emit(scaled)
         }
+    }
+
+    /// The newest webcam frame at the output geometry, scaled at most once.
+    private func liveOutput() -> CVPixelBuffer? {
+        guard let frame = latestLiveFrame else { return nil }
+        if let cached = scaledLiveFrame, cached.source === frame { return cached.output }
+        guard let output = pipeline.scaledToOutput(frame) else { return nil }
+        scaledLiveFrame = (frame, output)
+        return output
     }
 
     private func handleLoopFrame(_ loopBuffer: CVPixelBuffer) {
@@ -190,9 +203,9 @@ final class FrameRouter {
         switch frame {
         case .hold:
             // Nothing shown yet (e.g. the very first switch): no freeze to hold.
-            return heldFrame ?? (transitionToLoop ? loopBuffer : latestLiveOutput)
+            return heldFrame ?? (transitionToLoop ? loopBuffer : liveOutput())
         case .blend(let t):
-            guard let live = latestLiveOutput else { return loopBuffer }
+            guard let live = liveOutput() else { return loopBuffer }
             return transitionToLoop
                 ? pipeline.blend(from: live, to: loopBuffer, t: CGFloat(t))
                 : pipeline.blend(from: loopBuffer, to: live, t: CGFloat(t))
@@ -200,13 +213,13 @@ final class FrameRouter {
     }
 
     private func smartStartFrame() -> Int? {
-        guard let live = latestLiveOutput else { return nil }
+        guard let live = liveOutput() else { return nil }
         return loopEngine?.bestStartFrame(matching: pipeline.signature(of: live))
     }
 
     /// The step to begin the crossfade at, or nil to go right away.
     private func smartReturnStep() -> Int? {
-        guard let live = latestLiveOutput, let engine = loopEngine else { return nil }
+        guard let live = liveOutput(), let engine = loopEngine else { return nil }
         let best = engine.bestUpcomingStep(matching: pipeline.signature(of: live),
                                            horizon: Self.smartHorizonSteps)
         let start = best - Self.smartLeadSteps
