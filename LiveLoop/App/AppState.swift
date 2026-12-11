@@ -88,6 +88,9 @@ final class AppState: ObservableObject {
     private var osConfirmedInstalled = false
     /// One automatic retry per launch when the camera doesn't come back.
     private var retriedActivation = false
+    /// Set when an activation replaces a camera that was already installed
+    /// (an update, or Reinstall): this process then can't see the new one.
+    private var replacingExtension = false
     /// Clips deleted this session, most-recent last — the ⌘Z undo stack.
     private var deletionUndoStack: [Clip] = []
     /// True when the current engagement was started automatically because a
@@ -174,6 +177,7 @@ final class AppState: ObservableObject {
         observeAppTermination()
         Self.purgeStaleRecordings()
         _ = betaController
+        resumeAfterRelaunch()
     }
 
     /// Feed the in-app previews only while the panel is on screen. A hidden
@@ -312,6 +316,18 @@ final class AppState: ObservableObject {
                         // A replaced camera starts with the name it saved, which
                         // an older build may never have received.
                         SinkStreamPublisher.setCameraName(LiveLoop.cameraName(from: self.settings.cameraName))
+                    }
+                    if self.replacingExtension {
+                        // CoreMediaIO keeps this process's device list from
+                        // before the swap, so it can't find the new camera and
+                        // every frame would go nowhere (viewers see the off-air
+                        // card). A fresh process sees it: relaunch once.
+                        self.replacingExtension = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+                            if !SinkStreamPublisher.deviceIsAvailable() { self.relaunch() }
+                        }
+                        self.notify(.success, "Virtual camera ready ✓")
+                        return
                     }
                     // Replacing the extension sometimes leaves macOS with no
                     // camera running at all; a second activation brings it back.
@@ -598,7 +614,37 @@ final class AppState: ObservableObject {
 
     func installExtension() {
         notify(.working, "Setting up the virtual camera…", sticky: true)
+        replacingExtension = extensionInstalled
         extensionManager.install()
+    }
+
+    private static let resumeKey = "resumeAfterRelaunch"
+
+    /// Quits and reopens LiveLoop, picking the camera back up if it was on.
+    private func relaunch() {
+        if isEngaged {
+            UserDefaults.standard.set(engagedOnDemand ? "onDemand" : "manual", forKey: Self.resumeKey)
+        }
+        // Wait for this process to exit, or `open` would only bring it forward.
+        let reopen = Process()
+        reopen.executableURL = URL(fileURLWithPath: "/bin/sh")
+        reopen.arguments = ["-c", "while kill -0 $1 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"$2\"",
+                            "sh", String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundlePath]
+        do {
+            try reopen.run()
+        } catch {
+            UserDefaults.standard.removeObject(forKey: Self.resumeKey)
+            notify(.info, "Quit and reopen LiveLoop to finish updating the camera.", sticky: true)
+            return
+        }
+        NSApp.terminate(nil)
+    }
+
+    /// After `relaunch()`, turns the camera back on the way it was.
+    private func resumeAfterRelaunch() {
+        guard let how = UserDefaults.standard.string(forKey: Self.resumeKey) else { return }
+        UserDefaults.standard.removeObject(forKey: Self.resumeKey)
+        Task { await engage(onDemand: how == "onDemand") }
     }
 
     private static let extensionBuildKey = "extensionBuild"
